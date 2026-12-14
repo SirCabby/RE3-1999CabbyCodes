@@ -14,6 +14,14 @@
 //   WINEDLLOVERRIDES='ddraw=n,b;d3d9=n,b' RE3CC_ADOPT=1 wine <dir>/test_adopt.exe 'Z:\<dir>\' reshade adopt
 //   WINEDLLOVERRIDES='ddraw=n,b;d3d9=n,b' wine <dir>/test_adopt.exe 'Z:\<dir>\' reshade class
 //
+// and in a folder of its own with tests/fake_3dd.cpp built as <dir>/d3d9.dll, tests/fake_sys_d3d9.cpp as
+// <dir>/fake_sys_d3d9.dll and the exe copied in (no display needed either):
+//
+//   WINEDLLOVERRIDES='ddraw=n,b;d3d9=n,b' RE3CC_ADOPT=1 wine <dir>/test_adopt.exe 'Z:\<dir>\' 3dd adopt
+//   WINEDLLOVERRIDES='ddraw=n,b;d3d9=n,b' wine <dir>/test_adopt.exe 'Z:\<dir>\' 3dd class
+//   (and "3ddtrace" for each: 3DD with pilot.ini's trace=1, which hooks the device's Present too; and "3ddearly":
+//   a 3DD whose lookups the mod cannot hook, so that it stays in front: it must leave 3DD's device alone)
+//
 // (one process per run: the proxy keeps its state; RE3CC_ADOPT makes it take
 // the Windows path under Wine; ddraw=n,b is what Proton sets for the game). The
 // exe loads the proxy on its primary thread, which loads the stand-in wrapper
@@ -62,6 +70,23 @@
 // where the CreateDevice went. Against the stand-in built with
 // -DFAKE_D3D9_CALL_NULL (it calls 0 as ReShade does) a build without the fix
 // crashes there as the game would.
+//
+// "3dd" plays the Resident Evil 3DD Mod's d3d9.dll in the game's folder
+// (2026-12-12; tests/fake_3dd.cpp says what it does, from 3DD's source), over a
+// made-up Direct3D 9 in the system's place. 3DD hooks the IDirect3D9's and the
+// device's vtables in place, keeps a copy of each vtable as it first saw it for
+// its hooks to call, and puts its device hooks back at every scene frame - in
+// another copy, as its originals, when the device has moved to another vtable.
+// Over the mod's copy (the Windows path) that made its draw hooks call
+// themselves at the second frame: the stack overflow the game would have. On the
+// class path the mod never saw a device (3DD's CreateDevice is written into the
+// IDirect3D9's class at every Direct3DCreate9, over the mod's). And 3DD's
+// GetModuleHandleA("ddraw.dll") found the mod's proxy, not GOG's wrapper, so its
+// remaster switched itself off. Here: 3DD has to find the wrapper; every frame,
+// Reset and display rebuild (device and IDirect3D9 released, both made again)
+// has to reach the made-up functions exactly once through 3DD's hooks and the
+// mod's, with no hook coming round to itself; and the mod's present hook has to
+// be on the presents.
 #include <windows.h>
 #include <d3d9.h>
 
@@ -572,17 +597,208 @@ int run_reshade(const char* dir) {
   return 0;
 }
 
+// --- The Resident Evil 3DD Mod's d3d9.dll in the game's folder (tests/fake_3dd.cpp) ----
+// Their structures, as the stand-ins export them.
+struct FakeSysCounts {
+  LONG creates9, devices, released_devices, add_chains;
+  LONG device_presents, chain_presents, resets, test_levels;
+  LONG begin_scenes, end_scenes, clears, draws, stretch_rects, color_fills, set_targets, viewports;
+};
+struct Fake3DDState {
+  HMODULE ddraw_seen;
+  void* system_create9;
+  LONG inits, creates9, create_devices, unknown_d3d, hooked_devices, swap_hooks, table_changes, restores, releases;
+  LONG loop_slot;
+  LONG calls[128];
+  LONG swap_presents;
+};
+
+bool g_3dd_trace = false;
+bool g_3dd_early = false;
+
+int run_3dd(const char* dir) {
+  // 3DD loads <system>\d3d9.dll by full path: here the made-up one. Windows' d3d9.dll gives each device a vtable of
+  // its own; Wine's and DXVK's devices share their class's.
+  char sys[MAX_PATH];
+  std::snprintf(sys, sizeof(sys), "%sfake_sys_d3d9.dll", dir);
+  SetEnvironmentVariableA("RE3CC_FAKE_SYSTEM_D3D9", sys);
+  SetEnvironmentVariableA("RE3CC_FAKE_SYS_HEAP", g_expect_adopt ? "1" : nullptr);
+  SetEnvironmentVariableA("RE3CC_FAKE_3DD_TRACE", g_3dd_trace ? "1" : nullptr);
+  SetEnvironmentVariableA("RE3CC_FAKE_3DD_EARLY", g_3dd_early ? "1" : nullptr);
+  g_proxy = LoadLibraryA("ddraw.dll");
+  check(g_proxy != nullptr, "proxy loaded");
+  if (!g_proxy) return 1;
+  HMODULE wrapper = GetModuleHandleA("ddraw_orig.dll");
+  using FakeCreate9Fn = IDirect3D9*(__cdecl*)(UINT);
+  auto create = wrapper ? reinterpret_cast<FakeCreate9Fn>(GetProcAddress(wrapper, "FakeDirect3DCreate9")) : nullptr;
+  check(create != nullptr, "the proxy loaded the stand-in wrapper");
+  HMODULE tdd = GetModuleHandleA("d3d9.dll");
+  auto state_of = tdd ? reinterpret_cast<Fake3DDState*(__cdecl*)()>(GetProcAddress(tdd, "Fake3DDStateOf")) : nullptr;
+  auto frame3dd = tdd ? reinterpret_cast<void(__cdecl*)()>(GetProcAddress(tdd, "Fake3DDFrame")) : nullptr;
+  check(state_of && frame3dd, "d3d9.dll is the stand-in for 3DD's (the wrapper's d3d9.dll import binds to it)");
+  if (!create || !state_of || !frame3dd) return 1;
+  Fake3DDState* st = state_of();
+
+  // GOG's wrapper makes an IDirect3D9, releases it and makes another before its device.
+  IDirect3D9* first = create(D3D_SDK_VERSION);
+  if (first) first->Release();
+  IDirect3D9* d3d = create(D3D_SDK_VERSION);
+  check(d3d && st->inits == 1 && st->creates9 == 2, "the wrapper's Direct3DCreate9 went through the proxy to 3DD's, twice");
+  HMODULE sysm = GetModuleHandleA("fake_sys_d3d9.dll");
+  auto counts_of = sysm ? reinterpret_cast<FakeSysCounts*(__cdecl*)()>(GetProcAddress(sysm, "FakeSysCountsOf")) : nullptr;
+  auto class_of = sysm ? reinterpret_cast<void**(__cdecl*)()>(GetProcAddress(sysm, "FakeSysDeviceClass")) : nullptr;
+  check(counts_of && class_of && st->system_create9, "3DD loaded the made-up Direct3D 9 in the system's place");
+  if (!d3d || !counts_of || !class_of) return 1;
+  FakeSysCounts* n = counts_of();
+  void** dev_cls = class_of();
+  if (g_3dd_early)
+    check(st->ddraw_seen == g_proxy, "this 3DD's GetModuleHandleA(\"ddraw.dll\") passed the mod's hook by: it found the proxy");
+  else
+    check(st->ddraw_seen && st->ddraw_seen == wrapper,
+          "3DD's GetModuleHandleA(\"ddraw.dll\") found GOG's wrapper (ddraw_orig.dll), not the proxy - its remaster stays on");
+
+  HWND w = make_message_window("game window");
+  check(w != nullptr, "the game's window made");
+  char what[200];
+  // Frames as the game draws them under 3DD: a clear and a draw in a scene, 3DD's frame (it puts its device hooks
+  // back), the swap chain's present. Each has to reach the made-up function once, through 3DD's hook once.
+  auto frames = [&](IDirect3DDevice9* dev, IDirect3DSwapChain9* sc, int k, const char* name) {
+    const FakeSysCounts was = *n;
+    const LONG swaps = st->swap_presents, draws = st->calls[81], ends = st->calls[42], clears = st->calls[43];
+    for (int i = 0; i < k; ++i) {
+      dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(20, 20, 40), 1.0f, 0);
+      dev->BeginScene();
+      dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1);
+      dev->EndScene();
+      frame3dd();
+      sc->Present(nullptr, nullptr, nullptr, nullptr, 0);
+    }
+    const bool once = n->chain_presents - was.chain_presents == k && n->draws - was.draws == k &&
+                      n->end_scenes - was.end_scenes == k && n->clears - was.clears == k &&
+                      st->swap_presents - swaps == k && st->calls[81] - draws == k && st->calls[42] - ends == k &&
+                      st->calls[43] - clears == k;
+    std::snprintf(what, sizeof(what), "%s: %d frames, each draw, clear, EndScene and present through 3DD's hook once and on to "
+                  "Direct3D once%s (loop at slot %ld)", name, k, st->loop_slot >= 0 ? " - A HOOK CALLED ITSELF" : "",
+                  st->loop_slot);
+    check(once && st->loop_slot < 0, what);
+  };
+
+  D3DPRESENT_PARAMETERS pp;
+  IDirect3DDevice9* dev = make_device(d3d, w, &pp);
+  check(dev && st->create_devices == 1 && st->hooked_devices == 1 && st->unknown_d3d == 0 && n->devices == 1,
+        "CreateDevice: through 3DD's, which hooked the device");
+  if (!dev) return 1;
+  void** vt = vtable_of(dev);
+  if (g_3dd_early) {
+    check(!in_proxy(vt[17]) && !in_proxy(vt[14]) && !in_proxy(vt[16]) && !in_proxy(vt[42]) && in_module(vt[42], tdd) &&
+              in_module(vt[81], tdd),
+          "the device, which 3DD hooked in place before the mod saw it, was left alone: 3DD's hooks, none of the mod's");
+  } else if (g_expect_adopt) {
+    // With trace=1 3DD's Present is in slot 17 too, over the mod's, which it calls on to.
+    check(vt != dev_cls && (g_3dd_trace ? in_module(vt[17], tdd) : in_proxy(vt[17])) && in_proxy(vt[14]) &&
+              in_proxy(vt[13]) && in_module(vt[81], tdd) && in_module(vt[42], tdd) && in_module(vt[16], tdd),
+          "the device is on the mod's copy of its vtable, Present/GetSwapChain/CreateAdditionalSwapChain the mod's and "
+          "3DD's hooks written into it");
+  } else {
+    check(vt == dev_cls && (g_3dd_trace ? in_module(vt[17], tdd) : in_proxy(vt[17])) && in_proxy(vt[13]) &&
+              in_module(vt[81], tdd) && in_module(vt[42], tdd),
+          "the device shares its class's vtable, which holds the mod's Present/CreateAdditionalSwapChain and 3DD's hooks");
+  }
+  IDirect3DSwapChain9* sc = nullptr;
+  check(SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc && st->swap_hooks >= 1, "the wrapper's GetSwapChain(0); 3DD hooked its Present");
+  if (!sc) return 1;
+  frames(dev, sc, 4, "device 1");
+  // A Reset: 3DD's hook, then the mod's (which lets the panel's Direct3D objects go), then Direct3D's - once each.
+  sc->Release();
+  sc = nullptr;
+  const LONG resets = n->resets, hooked_resets = st->calls[16];
+  const HRESULT hr = dev->Reset(&pp);
+  std::snprintf(what, sizeof(what), "device 1: Reset through 3DD's hook once and on to Direct3D once (0x%08lX)", hr);
+  check(SUCCEEDED(hr) && n->resets - resets == 1 && st->calls[16] - hooked_resets == 1 && st->loop_slot < 0, what);
+  check(SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc, "GetSwapChain(0) after the Reset");
+  if (sc) frames(dev, sc, 2, "device 1 after the Reset");
+  if (g_3dd_trace) {
+    const LONG presents = n->device_presents, hooked = st->calls[17];
+    check(SUCCEEDED(dev->Present(nullptr, nullptr, nullptr, nullptr)) && n->device_presents - presents == 1 &&
+              st->calls[17] - hooked == 1 && st->loop_slot < 0,
+          "the device's own Present (3DD's trace=1 hooks it): through 3DD's hook once and on to Direct3D once");
+  }
+  // 3DD's display rebuild: the wrapper lets its device and its IDirect3D9 go and makes both again; 3DD lets go of what
+  // it holds on the old device when the wrapper asks for the new IDirect3D9.
+  if (sc) sc->Release();
+  dev->Release();
+  d3d->Release();
+  IDirect3D9* d3d2 = create(D3D_SDK_VERSION);
+  check(d3d2 && st->releases >= 1, "the rebuild: a new IDirect3D9, 3DD let go of the old device's resources");
+  D3DPRESENT_PARAMETERS pp2;
+  IDirect3DDevice9* dev2 = d3d2 ? make_device(d3d2, w, &pp2) : nullptr;
+  check(dev2 && st->create_devices == 2 && st->hooked_devices == 2 && n->devices == 2,
+        "the rebuilt device: through 3DD's, which hooked it");
+  IDirect3DSwapChain9* sc2 = nullptr;
+  if (dev2 && SUCCEEDED(dev2->GetSwapChain(0, &sc2)) && sc2) {
+    frames(dev2, sc2, 4, "the rebuilt device");
+    sc2->Release();
+  } else {
+    check(false, "the rebuilt device's GetSwapChain(0)");
+  }
+
+  const std::string log = read_log(dir);
+  auto has = [&log](const char* text) { return log.find(text) != std::string::npos; };
+  check(has("Direct3DCreate9 import hooked (it led to d3d9.dll+0x") && has(": another tool's, in the game's folder"),
+        "log: the wrapper's import led to another tool's d3d9.dll in the game's folder");
+  // pilot.ini here has 3DD's default keys: F5, F8, F7 and R, and Start, Back and Y on the pad.
+  check(has("config: the Resident Evil 3DD Mod is in this folder (d3d9.dll, pilot.ini): its keys F5, F8, F7, R, its pad "
+            "buttons Start, Back, Y") &&
+            has("ToggleKey (the panel's) F7 is 3DD's too - F6 for this run") &&
+            has("SkipKey (the cutscene skip's) F8 is 3DD's too - F9 for this run") &&
+            has("SkipPadButton Start is 3DD's too - RS for this run"),
+        "log: the panel's F7, F8 and Start, which 3DD uses too, moved to F6, F9 and RS");
+  if (g_3dd_early) {
+    check(!has("the mod is beneath it") && !has("dx9: first IDirect3DSwapChain9::Present") &&
+              !has("dx9: first IDirect3DDevice9::EndScene"),
+          "log: not beneath this 3DD, and none of the mod's hooks on the device's calls");
+    if (g_expect_adopt)
+      check(has("could not get beneath it - the device is left alone"),
+            "log: the device 3DD hooked in place was left alone, and why");
+    check(!has("CRASH"), "log: no crash");
+    if (dev2) dev2->Release();
+    if (d3d2) d3d2->Release();
+    DestroyWindow(w);
+    return 0;
+  }
+  check(has("the Resident Evil 3DD Mod's d3d9.dll (") && has("its GetProcAddress import hooked") &&
+            has("its GetModuleHandleA import hooked"),
+        "log: 3DD's d3d9.dll recognised (pilot.ini beside it) and its two lookups hooked");
+  check(has("the mod is beneath it: CreateDevice hooked in the IDirect3D9's vtable") && has("before 3DD took its copy"),
+        "log: the mod went beneath 3DD's d3d9.dll (its Direct3DCreate9 lookup) and hooked CreateDevice before 3DD's copy");
+  check(has("asked for \"ddraw.dll\"") && has("it gets GOG's wrapper, ddraw_orig.dll"),
+        "log: 3DD's ddraw.dll lookup answered with GOG's wrapper");
+  check(has("made beneath the Resident Evil 3DD Mod's d3d9.dll") && !has("could not get beneath"),
+        "log: both devices made beneath 3DD's d3d9.dll");
+  check(has("dx9: first IDirect3DSwapChain9::Present"), "log: the mod's present hook was on the presents");
+  check(has("dx9: the wrapper asked for another Direct3D object"), "log: the mod let go of the old device at the rebuild");
+  check(!has("CRASH"), "log: no crash");
+  if (dev2) dev2->Release();
+  if (d3d2) d3d2->Release();
+  DestroyWindow(w);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::printf("usage: test_adopt.exe <dir with ddraw.dll + a stand-in ddraw_orig.dll> overlay|shim|none|reshade adopt|class\n");
+    std::printf("usage: test_adopt.exe <dir with ddraw.dll + a stand-in ddraw_orig.dll> "
+                "overlay|shim|none|reshade|3dd|3ddtrace|3ddearly adopt|class\n");
     return 2;
   }
   const char* dir = argv[1];
   g_overlay = std::strstr(argv[2], "overlay") != nullptr;
   g_shim = std::strstr(argv[2], "shim") != nullptr;
   g_reshade = std::strstr(argv[2], "reshade") != nullptr;
+  const bool tdd = std::strstr(argv[2], "3dd") != nullptr;
+  g_3dd_trace = std::strstr(argv[2], "trace") != nullptr;
+  g_3dd_early = std::strstr(argv[2], "early") != nullptr;
   g_expect_adopt = std::strcmp(argv[3], "adopt") == 0;
   SetDllDirectoryA(dir);
   SetCurrentDirectoryA(dir);
@@ -597,12 +813,17 @@ int main(int argc, char** argv) {
   HANDLE t = CreateThread(nullptr, 0, other_thread, nullptr, 0, &g_other_tid);
   WaitForSingleObject(g_other_ready, 5000);
   std::printf("D3D9 through GOG's wrapper's way, %s%s, expecting %s:\n",
-              g_reshade  ? "ReShade's d3d9.dll in the game's folder (a stand-in, over a made-up Direct3D 9)"
+              tdd         ? (g_3dd_trace   ? "3DD's d3d9.dll in the game's folder with trace=1 (a stand-in, over a "
+                                             "made-up Direct3D 9)"
+                             : g_3dd_early ? "3DD's d3d9.dll in the game's folder, looking up the system's before the mod "
+                                             "can hook it (a stand-in, over a made-up Direct3D 9)"
+                                           : "3DD's d3d9.dll in the game's folder (a stand-in, over a made-up Direct3D 9)")
+              : g_reshade ? "ReShade's d3d9.dll in the game's folder (a stand-in, over a made-up Direct3D 9)"
               : g_overlay ? "the Steam overlay's way of hooking"
                           : "no overlay",
               g_shim ? ", Windows' shim for ResidentEvil3.exe" : "",
               g_expect_adopt ? "vtables of their own" : "the class hooks");
-  const int rc = g_reshade ? run_reshade(dir) : run();
+  const int rc = tdd ? run_3dd(dir) : g_reshade ? run_reshade(dir) : run();
   PostThreadMessageA(g_other_tid, WM_QUIT, 0, 0);
   WaitForSingleObject(t, 5000);
   if (looped()) std::printf("  LOOP: the overlay's hook and the proxy's called each other (a stack overflow in the game)\n");

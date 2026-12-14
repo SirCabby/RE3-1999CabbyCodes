@@ -19,7 +19,8 @@ laid out as RE1's panel is; beside the game's **load and save screens** (the mem
 **save file manager** that deletes a save or copies one into another slot, as RE1's and RE0's do on
 their load lists; and, on every screen, a **cutscene skip** (F8 or the pad's Start holds a
 cutscene or movie, picture and sound, and asks first). The same DLL runs in **The Mercenaries**,
-which on PC is an exe of its own (`RE3_MERCE.exe`, see "The Mercenaries"). Every
+which on PC is an exe of its own (`RE3_MERCE.exe`, see "The Mercenaries"), and beside the **Resident
+Evil 3DD Mod**, an HD remaster that is a `d3d9.dll` of its own (see "The Resident Evil 3DD Mod"). Every
 cheat switch is written back to the ini when it changes, so they survive a relaunch. `README.md` is the user-facing doc; this file records
 **what was reverse-engineered**. It is a sibling of `../RE1-1996CabbyCodes` (same architecture:
 proxy DLL, IAT hooks in `src/mem.h`, a main-thread tick, ImGui from the D3D9 device) and most of the
@@ -66,11 +67,13 @@ bisects a fault. Keep them on only for a diagnostic run and reset them after.
 
 `tests/test_adopt.cpp` (with `tests/fake_ddraw.cpp`, a stand-in for GOG's wrapper) runs the D3D9 hooks
 under Wine, with the Steam overlay's way of hooking, Windows' compatibility shim for
-`ResidentEvil3.exe` or ReShade's `d3d9.dll` (`tests/fake_d3d9.cpp`) played by the test (build and run
-commands in their headers; `RE3CC_ADOPT=1` makes the proxy take the Windows path under Wine). The
-overlay, shim and none modes need Wine's own D3D9, so a display: without one they print "SKIP: no
-Direct3D 9". The reshade mode's Direct3D 9 is made up and needs none. Keep its scratch
-folder in `~/.cache/re3cc-test/adopt`, not in `/tmp`. See "The panel's hooks on Windows".
+`ResidentEvil3.exe`, ReShade's `d3d9.dll` (`tests/fake_d3d9.cpp`) or the Resident Evil 3DD Mod's
+(`tests/fake_3dd.cpp`, over `tests/fake_sys_d3d9.cpp` in the system's place) played by the test (build
+and run commands in their headers; `RE3CC_ADOPT=1` makes the proxy take the Windows path under Wine).
+The overlay, shim and none modes need Wine's own D3D9, so a display: without one they print "SKIP: no
+Direct3D 9". The reshade and 3DD modes' Direct3D 9 is made up and needs none. Keep its scratch
+folder in `~/.cache/re3cc-test/adopt`, not in `/tmp`. See "The panel's hooks on Windows" and "The
+Resident Evil 3DD Mod".
 
 `tests/test_asgiven.cpp` builds `src/adopt.cpp` in and runs `adopt::AsGiven` over made-up objects under
 Wine (build and run commands in its header; "PASSED").
@@ -322,6 +325,91 @@ Fear3CabbyCodes' have the Steam overlay's log and `gameoverlayrenderer.dll`'s co
 - **Exit.** DllMain does nothing on a process exit. The teardown that ran there before (ImGui's D3D9
   objects and DirectSound, released under the loader lock) is what hung RE0CabbyCodes on close on
   Windows (2026-09-25).
+
+## The Resident Evil 3DD Mod (src/overlay_dx9.cpp, config.cpp, catalog.cpp; not yet seen in game)
+Asked for on 2026-12-12 ("Is it possible to make this mod compatible with this other mod?"). It is Nexus
+Mods 136, "Resident Evil 3DD Mod" 1.50 by Suneater: an HD remaster, a `d3d9.dll` and a `pilot.ini` (among
+other files) in `english\`. Its source is github.com/Suneater101/re3dd; the files named below are its.
+Neither the game nor 3DD is on this machine, so everything here was read from that source and played by
+stand-ins under Wine.
+- **How it loads.** GOG's wrapper's Direct3DCreate9 import binds to the `d3d9.dll` in `english\`, in
+  front of the system's. 3DD's `init()` runs at its first Direct3DCreate9, after our DllMain:
+  - it loads `<system dir>\d3d9.dll`;
+  - `installGameHooks()` (proxy.cpp) takes `GetModuleHandleA("ddraw.dll")`, checks GOG's wrapper at
+    +0x45B30 and patches it at +0x1D1A7, +0x1D1AE, +0x21CF7 and +0x21CFE;
+  - on every call it looks the system's Direct3DCreate9 up through `GetProcAddress`.
+
+  It is built with MSVC's static CRT, so both lookups go through its KERNEL32 imports.
+- **Its hooks.** `cloneTable` keeps a copy of a vtable the first time it sees that table, and its hooks
+  call on through the copy. It hooks in place:
+  - the IDirect3D9's CreateDevice (16);
+  - the device's 16, 42, 81-84, 34, 35, 37, 43, 47 and 3 (and 17 with pilot.ini's `trace=1`);
+  - the implicit swap chain's Present (3, taken through GetSwapChain(0)).
+
+  Every scene frame `keepDeviceHooks` checks the device. A device on another vtable has that table
+  copied again as the originals. Otherwise the hooks go back in, each taking what was in its slot as
+  the original.
+- **What broke**, played by `tests/fake_3dd.cpp` against the build before the fix:
+  - Windows: the adopted device's copy already held 3DD's hooks (3DD hooks the device before its
+    CreateDevice returns to ours). `keepDeviceHooks` then found the device on our copy, copied it as
+    its originals and hooked it in place, so its hooks called ours and ours called its. The stand-in's
+    frames looped at the first draw and Reset failed (8 failures).
+  - Linux: 3DD's CreateDevice went back over ours in the IDirect3D9's class at every Direct3DCreate9.
+    No device was seen, so there was no panel (5 failures).
+  - Both: `GetModuleHandleA("ddraw.dll")` found our proxy. 3DD's check of the wrapper failed, which
+    turns its remaster off.
+- **The fix: beneath it** (`install_beneath`, called by `install_import` once the wrapper's import is
+  known).
+  - The `d3d9.dll` in the wrapper's folder is the one taken. ReShade (its `ReShadeVersion` export)
+    keeps the path of "The panel's hooks on Windows". It is 3DD when `pilot.ini` is beside it. The mod
+    pins itself, then hooks that DLL's KERNEL32 `GetProcAddress` and `GetModuleHandleA` imports.
+  - `GetProcAddress(<another module>, "Direct3DCreate9")` answers `create9_beneath`. That calls the
+    real one and, once, hooks CreateDevice in the new IDirect3D9's vtable before 3DD's code sees the
+    object, so 3DD's copy holds ours.
+  - The device's hooks (an adopted copy on Windows, the class under Wine) go in inside that
+    CreateDevice, also before 3DD's `hookDevice`. Every chain runs 3DD's hook, then ours, then
+    Direct3D's. While beneath, the wrapper's own Direct3DCreate9 hook (`hk_create9`) does nothing
+    more.
+  - `GetModuleHandleA("ddraw.dll")` (or `"ddraw"`) answers `proxy::original()`: GOG's wrapper.
+  - The mod may not get beneath (a 3DD that bypasses its imports; `RE3CC_FAKE_3DD_EARLY` plays one).
+    Then a device that comes back with some of its slots in that `d3d9.dll` is left alone
+    (`hooked_in_place`): no panel, and the log says why.
+  - The wrapper's next Direct3DCreate9 while a device is up is a display rebuild. `let_go_of_device`
+    first shuts ImGui's DX9 backend (which holds a reference to the device) and releases the still.
+- **Keys** (`fit_around_3dd`, from `config::load`). When `english\` holds both `d3d9.dll` and
+  `pilot.ini`, the mod reads 3DD's keys as its `LoadConfig` does (mod_menu.h):
+  - keys, `GetPrivateProfileInt` in `[pilot]`: `options_key` F5 (its menu), `hd_key` F8 (the remaster),
+    `fps60_key` F7 (60 fps), `reload_key` R, `options_legacy_key` none;
+  - pad buttons, `offset,value` of DIJOYSTATE (48 + button: 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 LT, 7 RT,
+    8 Back, 9 Start, 10 LS, 11 RS): `menu_pad` Start, `hd_pad` Back, `fps60_pad` none, `reload_pad` Y;
+  - a missing line is the default, an empty one none.
+
+  3DD reads keys in the window procedure beneath ours and the pad through DirectInput, so a shared key
+  did both things. A ToggleKey or SkipKey of 3DD's moves, for the run, to the first of F6, F9, F11, F2
+  and F3 that is neither 3DD's nor our other key. A SkipPadButton of 3DD's moves to RS, then LS, else
+  none. The ini is not written; the log says what moved. With 3DD's defaults the panel is on F6 and the
+  skip on F9 and RS.
+- **The Glock 18C** (glock18c.h). Two placeholders become weapons: 0x53 single shots `{1, 19, 0,
+  0x11}` and 0x54 automatic `{1, 19, 0, 0x15}`. 3DD names them in code (hooks on the five callers of
+  0x42F290), so the name table still says "BOTU". See "Items from other mods" for how the catalog
+  lists them. 3DD's mode switch reads slot flag 0x100 as single shots, as the game's does for the
+  Assault Rifle, and its new game puts one in the box with 0x111. A new slot made from the panel gets
+  the same (see "The inventory").
+- **What of 3DD's touches ours and was left alone.**
+  - It points the combine lookup's two table operands (0x4DCB52, 0x4DCB5B) at a copy with the
+    Glock's rows. `discover_mixing` reads the table through those operands, and the copy keeps every
+    reloading-tool recipe.
+  - It wraps the input poll's two call sites (0x4238C6, 0x42FB60) and adds input of its own after the
+    poll. The input guard's stores are inside the poll and still work. What 3DD adds may still reach
+    the game while a panel field has focus.
+- **Installing.** 3DD's installer (`Install-3DD.ps1`) stops unless `ddraw.dll`'s SHA-256 is GOG's
+  (`0058B1ED...`); it checks both exes too. So 3DD goes in first. With ours in, put the stock DLL
+  back, install 3DD, then install ours again.
+- **On Linux**, Proton's DXVK sets the d3d9 override to native, so 3DD's `d3d9.dll` in `english\`
+  loads with only the ddraw launch option. With `PROTON_USE_WINED3D=1` it needs `d3d9=n,b` as well.
+- **Tests.** `tests/test_adopt.cpp`'s modes `3dd`, `3ddtrace` (pilot.ini's `trace=1`) and `3ddearly`,
+  each on both paths, with `WINEDLLOVERRIDES='ddraw=n,b;d3d9=n,b'` (commands in its header). All six
+  pass with the fix; the ReShade mode and the overlay, shim and none modes still pass.
 
 ## What the game does
 
@@ -820,7 +908,7 @@ the first. `PTR = 0xA623E4 = 0xA62164 + [0xA623E8] * 0x140`. Inside that 0x140-b
 
 | what | offset | notes |
 | --- | --- | --- |
-| ten slots | +0x00 | four bytes each: **id, count, flags, spare** (0x46F212 reads id at +0, count at +1; 0x4D9E28 tests bit 0x10 of +2) |
+| ten slots | +0x00 | four bytes each: **id, count, a flags word** (0x46F212 reads id at +0, count at +1; the flags are a u16 at +2 - "A slot's flags" below) |
 | **item box** | +0x28 | **64 slots** of the same shape. The box screen (0x4E4000..0x4E5900) draws them as a ring - the cursor less three, `+0x40` when negative (0x4E5751) - and swaps a whole slot with an inventory slot (0x4E4904) |
 | equipped slot | +0x128 | a **slot index**, 0xFF for none (0x4DA649 writes the cursor there) |
 | equipped weapon | +0x129 | the equipped weapon's **item id**, 0 for none. Every equip writes the pair: 0x4DA643, 0x46BD22, and the box screen clears both (0xFF/0) when the equipped weapon is stored (0x4E4810). *Not* the character, as this file once said |
@@ -869,10 +957,28 @@ flags hold 0x4000 or 0x80. Infinite ink ribbons patches both: `7C 1A` → `90 90
 **The item table is 0x52AC50**, four bytes per id for ids 0..171: `+0` kind (1 weapon, 2 ammo,
 3 heal, 4 other, 5 key, 6 ribbon/reloading tool/game instructions, 7 file, 8 map - `items::Kind` has
 the same values), `+1` how many of it one slot holds, `+2` the name to
-show once it has been examined, `+3` which ammo a weapon takes. The pickup at 0x46F212 caps a stack
+show once it has been examined, `+3` the low byte of the flags a new slot of it starts with (below). The pickup at 0x46F212 caps a stack
 with column +1; the name lookup at 0x42F292 does
 `name = 0x51AF10 + u16[0x51B7EC + id*2]`, swapping `id` for `table[id].b2 - 0x55` once the "examined"
 flag (checked against 0xA62078) is set.
+
+**A slot's flags** are a u16 at `+2` (2026-12-12, for 3DD's Glock).
+- **A new slot** gets the item table's `+3`, zero-extended: the pickup into an empty slot (0x4DC5CF) and
+  the combine (0x4DB89C, 0x4DB975, ...) write it so. The pickup puts 0x100 on top for the manual Assault
+  Rifle (0x0E, 0x4DC5F4), and the mode switch (0x4DBEF0) moves 0x100 between 0x0E and 0x0F.
+- **Bits 0..1** say how the status screen draws the count (0x4DE0BB per slot, 0x4DE167 for the equipped
+  one, through the switch in 0x4DE620): 0 not at all, 1 a number, 2 a number and a sign after it (the
+  rifle and its clip, 0x0E, 0x0F and 0x1D), 3 the infinity sign. 3 also skips the decrement (0x4DEA2A).
+  **Bits 2..3** are the number's colour.
+- **0x10** gives the item menu its fourth action, the rifle's mode switch (0x4D9E28). **0x20** is an
+  item that needs both hands (0x2B the crank, 0x3D the iron pipe; 0x4DA8D6).
+- With the Mercenaries' $9,999 reward (bit 9 of 0xA61F60), the pickup ORs 3 into a weapon's flags (ids
+  2..0x14), and a Mine Thrower (0x0C) becomes an M. Thrower E (0x14) with flags 7 (0x4DC5FB).
+- **The editor** gives a new item the table's flags, plus 0x100 for the manual rifle and 3DD's
+  single-shot Glock (`catalog::new_slot_flags`, `itemtext::new_slot_flags`). A count change keeps the
+  word, and every move carries all of it. Until 2026-12-12 it wrote 0: a weapon or ammo put in from the
+  panel showed no count on the game's screen, and a rifle had no mode switch. The reward's infinite
+  flags are left to the panel's own Infinite ammo.
 
 **The game's text is stored shifted**: every character is its ASCII code minus 0x24, 0x00 is a space,
 0xEA introduces a glyph from a second set (`S`,`T`,`A`,`R`,`&`), and 0xF7/0xFE/0xFF are separators.
@@ -903,7 +1009,12 @@ mod was looked at; this is what any of them has to do for the game to show an it
   - an id the game names otherwise, `BOTU` and `no item` aside, is listed under the game's name, with
     its kind and maximum, and marked as another mod's (the picker's tooltip, one log line each);
   - a record past 0xAB with no name to read (a mod that answers the lookup in code of its own) is
-    listed as "item 0xNN".
+    listed as "item 0xNN";
+  - a placeholder whose record is not as shipped (another kind or maximum, or any flags:
+    `itemtext::placeholder_put_to_use`) is another mod's even while the name table still says "BOTU".
+    It is listed under the name `itemtext::kModItems` gives that exact record, else as "item 0xNN".
+    The list holds 3DD's Glock 18C (see "The Resident Evil 3DD Mod"). `test_itemtext` checks, in both
+    exes, that every placeholder ships with `items.h`'s kind and maximum and no flags.
 - **Checked offline only.** `test_itemtext` reads all 153 listed items back as themselves and the 18
   placeholders as placeholders, in both exes. No run of the game yet: the build was written on
   2026-11-13 with the game not installed on this machine and installed on the laptop only.
@@ -1312,9 +1423,21 @@ cutscene skip holds the same guard while it asks, while it fast-forwards (not wh
 choice waits for the player) and for 400 ms after, so the key that answered it is not also a press.
 
 ## What is not done yet
+- **The Resident Evil 3DD Mod has not been run with the mod** (see its section). Everything there was
+  read from its source and played by stand-ins. A run's log should show, in order:
+  - "config: the Resident Evil 3DD Mod is in this folder", and a line for each key that moved;
+  - "overlay: the Resident Evil 3DD Mod's d3d9.dll (...) is another tool's d3d9.dll in front of the
+    system's", with both imports hooked;
+  - "the mod is beneath it", then `asked for "ddraw.dll"` ... "it gets GOG's wrapper";
+  - "device ... made beneath the Resident Evil 3DD Mod's d3d9.dll", then the swap chain's first
+    Present.
+
+  Not known: how the panel sits over 3DD's larger picture, how 3DD's own menu and the panel share the
+  mouse, and whether 3DD's added input reaches the game while a panel field has focus.
 - **Items from other mods have not been seen in the game** ("Items from other mods"). The log of the
-  next run should say "items: 153 offered, 0 of them from another mod". Nothing has been tried yet
-  with a mod that adds items.
+  next run should say "items: 153 offered, 0 of them from another mod" - with 3DD, "155 offered, 2 of
+  them from another mod", after lines for 0x53 "Glock 18C" and 0x54 "Glock 18C Auto". Nothing has
+  been tried yet with a mod that adds items.
 - **The crash logger's changes of 2026-11-10** ("The crash logger"): run in `tests/test_crash.cpp` and
   loaded by `test_adopt` only - not seen at a real crash, beside a crash handler that locks the filter,
   or with Enigma's own exceptions in the game.
@@ -1416,8 +1539,8 @@ choice waits for the player) and for 400 ms after, so the key that answered it i
   whichever block is in play.
 - **A live icon redraw.** See "The inventory": the game's screen shows an edit the next time it
   opens. Redrawing in place means calling its icon upload (0x4DCCE0), which the rules forbid.
-- **Item flags.** Bits 0..1 = 3 mark a weapon as infinite (0x4DEA2A, 0x4DEC36: no decrement). Byte +2 of a slot is carried along on every move and cleared when the editor puts a
-  different item in a slot; what its bits mean (0x10 at 0x4D9E28, 0x20 at 0x4DA8D6) is not known.
+- **Item flags.** What the bits do is in "The inventory" (A slot's flags). The panel does not show or
+  edit them. The colours of bits 2..3 and what 0x4 says beside the rifle's 0x10 were not looked at.
 
 ## Dead ends worth not repeating
 - **Swapping the green + red and green + blue mix labels.** On 2026-10-07 the user saw a green + red

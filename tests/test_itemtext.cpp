@@ -8,9 +8,14 @@
 // Every item items.h lists has to read back from the game's own name table as
 // the same item (so the panel never takes one of the game's items for another
 // mod's), every placeholder ("BOTU", "no item") as a placeholder, and the
-// decoder has to keep its punctuation and the S.T.A.R.S. glyphs. The tables are
-// build 21774525's (both exes have them at the same addresses): the u16 name
-// offsets at 0x51B7EC, the text at 0x51AF10.
+// decoder has to keep its punctuation and the S.T.A.R.S. glyphs. Every
+// placeholder's record in the item table has to be the one items.h gives it,
+// with no slot flags, so that only a mod's changes make one an item (the
+// Resident Evil 3DD Mod's Glock 18C, whose two records are checked by name), and
+// a new slot of the Assault Rifle has to start as its mode switch leaves one.
+// The tables are build 21774525's (both exes have them at the same addresses):
+// the u16 name offsets at 0x51B7EC, the text at 0x51AF10, the item table's
+// four-byte records at 0x52AC50.
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -59,6 +64,15 @@ void fail(const char* what, int id, const char* a, const char* b) {
   ++g_fail;
 }
 
+// The item table's record: kind, slot maximum, examined name, slot flags.
+bool record(int id, uint8_t rec[4]) {
+  size_t avail = 0;
+  const uint8_t* r = at_va(0x52AC50 + 4 * id, &avail);
+  if (!r || avail < 4) return false;
+  std::memcpy(rec, r, 4);
+  return true;
+}
+
 bool game_name(int id, char* out, size_t n) {
   size_t avail = 0;
   const uint8_t* off = at_va(0x51B7EC + 2 * id, &avail);
@@ -103,7 +117,39 @@ int main(int argc, char** argv) {
       ++placeholders;
       if (!itemtext::placeholder(name)) fail("a placeholder reads as an item", d.id, d.name, name);
     }
+    uint8_t rec[4];
+    if (d.id <= items::kLastId && !record(d.id, rec)) {
+      fail("no record", d.id, d.name, "");
+    } else if (d.id <= items::kLastId &&
+               itemtext::placeholder_put_to_use(d.name, d.kind, d.maximum, rec[0], rec[1], rec[3])) {
+      char got[32];
+      std::snprintf(got, sizeof(got), "{%d, %d, %d, 0x%02X}", rec[0], rec[1], rec[2], rec[3]);
+      fail("a placeholder as shipped taken for another mod's item", d.id, d.name, got);
+    }
   }
+  // 3DD's Glock 18C in its two placeholders: an item of another mod's, by its name, a single-shot slot flagged as
+  // 3DD's mode switch flags it (its new game gives one 0x111).
+  const items::Def* glock = items::find(0x53);
+  const items::Def* glock_auto = items::find(0x54);
+  if (!glock || !glock_auto || !itemtext::placeholder_put_to_use(glock->name, glock->kind, glock->maximum, 1, 19, 0x11) ||
+      !itemtext::placeholder_put_to_use(glock_auto->name, glock_auto->kind, glock_auto->maximum, 1, 19, 0x15))
+    fail("3DD's Glock records not taken for another mod's items", 0x53, "", "");
+  const itemtext::ModItem* single = itemtext::mod_item(0x53, 1, 19, 0x11);
+  const itemtext::ModItem* automatic = itemtext::mod_item(0x54, 1, 19, 0x15);
+  if (!single || std::strcmp(single->name, "Glock 18C") != 0 || itemtext::new_slot_flags(0x53, 0x11, single) != 0x111)
+    fail("3DD's Glock 18C", 0x53, single ? single->name : "", "");
+  if (!automatic || std::strcmp(automatic->name, "Glock 18C Auto") != 0 ||
+      itemtext::new_slot_flags(0x54, 0x15, automatic) != 0x15)
+    fail("3DD's Glock 18C Auto", 0x54, automatic ? automatic->name : "", "");
+  if (itemtext::mod_item(0x53, 4, 1, 0) || itemtext::mod_item(0x54, 1, 19, 0x11))
+    fail("a record taken for 3DD's Glock that is not its", 0x53, "", "");
+  // The Assault Rifle: manual 0x0E flag 0x100 on top of its record's, automatic 0x0F its record's alone.
+  uint8_t manual[4], automatic_rifle[4];
+  if (!record(0x0E, manual) || !record(0x0F, automatic_rifle) ||
+      itemtext::new_slot_flags(0x0E, manual[3], nullptr) != (0x100 | manual[3]) ||
+      itemtext::new_slot_flags(0x0F, automatic_rifle[3], nullptr) != automatic_rifle[3] || !(manual[3] & 0x10) ||
+      !(automatic_rifle[3] & 0x10))
+    fail("the Assault Rifle's new slot flags", 0x0E, "", "");
   char s[48];
   if (!game_name(0x2F, s, sizeof(s)) || std::strcmp(s, "S.T.A.R.S. Card") != 0) fail("glyphs", 0x2F, s, "S.T.A.R.S. Card");
   if (!game_name(0x86, s, sizeof(s)) || std::strcmp(s, "Dario's Memo") != 0) fail("apostrophe", 0x86, s, "Dario's Memo");

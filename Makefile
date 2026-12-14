@@ -225,6 +225,10 @@ dist: $(TARGET)
 	  "  Proton does not load a native ddraw.dll for Resident Evil 3 by itself," \
 	  "  so without that line Wine uses its own and the mod never loads." \
 	  "" \
+	  "  With the Resident Evil 3DD Mod: install 3DD first (its installer wants" \
+	  "  the game's own ddraw.dll), then this mod. While 3DD is there, the panel" \
+	  "  is on F6 and the cutscene skip on F9 (3DD uses F7 and F8)." \
+	  "" \
 	  "UNINSTALL" \
 	  "  Delete $(NAME).dll and rename $(ORIG).dll back to $(NAME).dll." \
 	  "" \

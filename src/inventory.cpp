@@ -206,8 +206,9 @@ void apply_set(const View& v, const Request& r) {
     note(true, "%s has no empty slot", who_name(v.who));
     return;
   }
-  // A new item starts with clear flags; a count change keeps the slot's own.
-  if (!game::write_slot(at, r.id, count, r.id == live.id ? -1 : 0)) {
+  // A new item starts with the flags the game gives one (the item table's, and the single-shot mode's flag for the
+  // manual Assault Rifle and 3DD's single-shot Glock); a count change keeps the slot's own.
+  if (!game::write_slot(at, r.id, count, r.id == live.id ? -1 : catalog::new_slot_flags(r.id))) {
     note(true, "slot %d could not be written", at + 1);
     return;
   }

@@ -2101,7 +2101,7 @@ bool read_bag(Bag* out) {
     const uintptr_t s = b + static_cast<uintptr_t>(i) * kSlotStride;
     out->slot[i].id = peek<uint8_t>(s + kSlotId);
     out->slot[i].count = peek<uint8_t>(s + kSlotCount);
-    out->slot[i].flags = peek<uint8_t>(s + kSlotFlags);
+    out->slot[i].flags = peek<uint16_t>(s + kSlotFlags);
   }
   return true;
 }
@@ -2115,20 +2115,22 @@ bool read_box(ItemSlot* out) {
     const uintptr_t s = b + g.box_off + static_cast<uintptr_t>(i) * kSlotStride;
     out[i].id = peek<uint8_t>(s + kSlotId);
     out[i].count = peek<uint8_t>(s + kSlotCount);
-    out[i].flags = peek<uint8_t>(s + kSlotFlags);
+    out[i].flags = peek<uint16_t>(s + kSlotFlags);
   }
   return true;
 }
 
 namespace {
+// A slot's flags are a word: the game writes and tests +2 as a u16 (its combine,
+// 0x4DB8A5; its mode switch's 0x100, 0x4DBEF0), so the editor keeps both bytes.
 void put_slot(uintptr_t s, int id, int count, int flags) {
   poke<uint8_t>(s + kSlotId, static_cast<uint8_t>(id));
   poke<uint8_t>(s + kSlotCount, static_cast<uint8_t>(id ? count : 0));
-  if (!id) poke<uint8_t>(s + kSlotFlags, 0);
-  else if (flags >= 0) poke<uint8_t>(s + kSlotFlags, static_cast<uint8_t>(flags));
+  if (!id) poke<uint16_t>(s + kSlotFlags, 0);
+  else if (flags >= 0) poke<uint16_t>(s + kSlotFlags, static_cast<uint16_t>(flags));
 }
 bool slot_values_ok(int id, int count, int flags) {
-  return id >= 0 && id <= 0xFF && count >= 0 && count <= 0xFF && flags <= 0xFF;
+  return id >= 0 && id <= 0xFF && count >= 0 && count <= 0xFF && flags <= 0xFFFF;
 }
 }  // namespace
 
@@ -2194,6 +2196,10 @@ int item_max(int id) {
 int item_kind(int id) {
   if (item_rules_known() && id > 0 && id <= g.item_table_last) return peek<uint8_t>(g.item_table + 4u * id);
   return items::kind(id);
+}
+int item_flags(int id) {
+  if (item_rules_known() && id > 0 && id <= g.item_table_last) return peek<uint8_t>(g.item_table + 4u * id + 3);
+  return 0;
 }
 bool refresh_item_tables() {
   static const mem::Pattern table_sig = mem::parse_pattern(kSigItemTable);

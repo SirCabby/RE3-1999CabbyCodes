@@ -172,8 +172,9 @@ bool items_known();
 bool box_known();
 bool read_bag(Bag* out);
 bool read_box(ItemSlot* out);  // kBoxSlots of them
-// One slot of the inventory or the box. `flags` < 0 keeps the slot's flags
-// byte (a count change); an empty slot is written as all zeroes.
+// One slot of the inventory or the box. `flags` is the slot's flags word (+2,
+// a u16 to the game); < 0 keeps it (a count change). An empty slot is written as
+// all zeroes.
 bool write_slot(int index, int id, int count, int flags = -1);
 bool write_box_slot(int index, int id, int count, int flags);
 // The game keeps the inventory packed: taking a slot out moves every slot after
@@ -200,6 +201,10 @@ bool weapon_put_away();
 bool item_rules_known();
 int item_max(int id);   // how many of this item one slot holds
 int item_kind(int id);  // the table's kind column: 1 weapon, 2 ammo, 3 heal, 4 other, 5 key, 6 ribbon/tool, 7 file, 8 map
+// The table's column +3: the low byte of the flags word a slot of the item starts
+// with (bits 0..1: 1 counted, 3 infinite; 0x10 the Assault Rifle's mode switch;
+// 0x20 both hands). 0 without the table.
+int item_flags(int id);
 int item_table_last();  // the last id the table has a record for
 // Whether two slots of this item combine, as the box screen combines them:
 // ammo, ink ribbons and the reloading tool - anything of kind 2, 5 or 6 that a

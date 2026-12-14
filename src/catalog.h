@@ -28,6 +28,7 @@ items::Quantity quantity(int id, int count);  // " x12", or nothing
 bool listed(int id);              // the pickers offer it
 bool from_mod(int id);            // listed from the game's own tables, not items.h's
 bool listed_before(int a, int b); // bank by bank, by name within a bank
+int new_slot_flags(int id);       // the flags word a new slot of it starts with (main thread: reads the game)
 const int* order(int* n);         // every listed id in that order
 
 void tick();  // main thread, once the game is discovered

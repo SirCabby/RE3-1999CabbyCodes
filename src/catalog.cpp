@@ -24,7 +24,17 @@ struct Entry {
   uint8_t bank;
   bool listed;
   bool from_mod;
+  uint8_t named_by;  // for another mod's item: where its name came from (Named)
 };
+// Where the name of another mod's item came from, for the log.
+enum Named : uint8_t { kByGame = 0, kByKnownMod = 1, kUnnamed = 2 };
+const char* named_by_text(int n) {
+  switch (n) {
+    case kByKnownMod: return "a placeholder of the game's put to use by another mod, by the name the panel knows it by";
+    case kUnnamed: return "a record of the game's item table with no name the panel can read";
+    default: return "from the game's own tables, not this mod's list";
+  }
+}
 
 struct Catalog {
   Entry e[kIds];
@@ -65,6 +75,14 @@ void build(Catalog* c, bool live) {
       x.listed = true;
     } else if (rec && id > items::kLastId && !named) {
       x.listed = x.from_mod = true;  // a record past the game's own, with no name the lookup's tables give
+      x.named_by = kUnnamed;
+    } else if (rec && d && itemtext::placeholder_put_to_use(d->name, d->kind, d->maximum, kind, max, game::item_flags(id))) {
+      // A placeholder another mod made an item of, named in its own code (3DD's Glock 18C): the name the panel
+      // knows it by, or its number.
+      const itemtext::ModItem* m = itemtext::mod_item(id, kind, max, game::item_flags(id));
+      use = m ? m->name : nullptr;
+      x.listed = x.from_mod = true;
+      x.named_by = m ? kByKnownMod : kUnnamed;
     } else {
       use = named ? game_name : d ? d->name : nullptr;
     }
@@ -148,6 +166,12 @@ const int* order(int* n) {
   return c.order;
 }
 
+int new_slot_flags(int id) {
+  if (id <= 0 || id > 0xFF) return 0;
+  const int flags = game::item_flags(id);
+  return itemtext::new_slot_flags(id, flags, itemtext::mod_item(id, game::item_kind(id), game::item_max(id), flags));
+}
+
 void tick() {
   static DWORD last = 0;
   static bool first = true;
@@ -173,8 +197,8 @@ void tick() {
   for (int id = 0; id < kIds; ++id) {
     const Entry& x = next.e[id];
     if (x.from_mod && (first || std::memcmp(&x, &was.e[id], sizeof(x)) != 0))
-      logf("items: 0x%02X \"%s\" (kind %d, a slot holds %d) - from the game's own tables, not this mod's list", id,
-           x.name, x.kind, x.max);
+      logf("items: 0x%02X \"%s\" (kind %d, a slot holds %d) - %s", id, x.name, x.kind, x.max,
+           named_by_text(x.named_by));
   }
   if (first || next.mods != was.mods || next.n != was.n)
     logf("items: %d offered, %d of them from another mod", next.n, next.mods);

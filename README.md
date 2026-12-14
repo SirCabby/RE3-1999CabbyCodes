@@ -46,6 +46,25 @@ with no panel and nothing in the log.
 > Steam's *Verify integrity of game files* puts the stock `ddraw.dll` back and removes the mod.
 > Just install it again.
 
+### With the Resident Evil 3DD Mod
+
+The [Resident Evil 3DD Mod](https://www.nexusmods.com/residentevil3nemesis/mods/136), an HD remaster
+that puts its own `d3d9.dll` and `pilot.ini` in the same `english` folder, works together with this mod.
+
+- **Install 3DD first.** Its installer checks that `ddraw.dll` is still the game's own, and stops if
+  it finds this mod's. If this mod is already in, put the game's `ddraw.dll` back (see *Uninstall*),
+  install 3DD, then install this mod again.
+- **Keys.** 3DD uses F5 (its options), F7 (60 fps), F8 (the remaster on and off) and R (reload), and
+  Start, Back and Y on a pad. While 3DD is in the folder this mod moves out of their way: the panel
+  goes on **F6**, and the cutscene skip on **F9** and the pad's **right stick** (pressed in). The skip
+  then answers to those in place of F8 and Start. The mod reads 3DD's `pilot.ini` each time the game
+  starts, so it follows if you change 3DD's keys. Your own settings in `RE3-1999CabbyCodes.ini` are
+  not changed, and the log says which keys were used.
+- **3DD's Glock 18C** is in the panel's item lists as *Glock 18C* and *Glock 18C Auto*. One you put
+  in from the panel works like 3DD's own, mode switch included.
+- **On Linux / Steam Deck** the launch option above is all it needs. If you also run with
+  `PROTON_USE_WINED3D=1`, add `d3d9=n,b`: `WINEDLLOVERRIDES="ddraw=n,b;d3d9=n,b" %command%`.
+
 ## Use
 
 Play as usual. Open the **status screen** (whichever key your controls have it on) and the panel is
@@ -246,7 +265,8 @@ to 250.
 of its unused item slots a new item, those items show up in the lists too, under the names that mod
 gives them, filed by the kind of item it says they are, and with the counts it sets. Hover over one to see
 its item number. The panel reads the game's own item list as it runs, so nothing needs setting up;
-the log names every item it found this way.
+the log names every item it found this way. An item that its mod names in code of its own shows as
+*item* and its number, unless the panel knows it (the Resident Evil 3DD Mod's Glock 18C).
 
 **The item box** is the game's: the same 64 slots every item box in the city opens. **Store**
 beside an inventory slot puts that item in it, **Take** puts a box item into your inventory, and
